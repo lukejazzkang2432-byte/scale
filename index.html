@@ -601,7 +601,7 @@ const agoLabel=t=>{const m=Math.floor((Date.now()-t)/60000);
   return m<1?'방금':m<60?m+'분 전':m<1440?Math.floor(m/60)+'시간 전':Math.floor(m/1440)+'일 전';};
 
 /* ═════ 클라우드 ═════ */
-let FB={db:null,unsub:null,doc:null,lastPush:0,user:null,acl:null,pending:{},pendN:0};
+let FB={db:null,unsub:null,doc:null,lastPush:0,user:null,acl:null,pending:{},pendN:0,mails:{},mailUnsub:null,mailSent:''};
 const timeout=(p,ms=20000,msg='서버 응답이 없어요. 잠시 후 다시 시도해주세요')=>
   Promise.race([p,new Promise((_,rj)=>setTimeout(()=>rj(new Error(msg)),ms))]);
 function loadFB(){
@@ -649,15 +649,24 @@ const FV=()=>firebase.firestore.FieldValue;
 async function askAccess(cid,extra){
   const u=FB.user;if(!u)return;
   const p={name:ME.name||u.displayName||'',gname:u.displayName||'',mid:ME.id||'',at:Date.now(),...(extra||{})};
+  saveMail(cid,p.name);
   await timeout(FB.db.collection(COL).doc(cid).set({pending:{[u.uid]:p}},{merge:true}));
 }
+const MCOL='cmails';
+function saveMail(cid,name){const u=FB.user;if(!u||!cid||FB.mailSent===cid+u.uid)return;
+  FB.db.collection(MCOL).doc(cid).set({[u.uid]:{e:u.email||'',n:name||ME.name||u.displayName||'',at:Date.now()}},{merge:true})
+    .then(()=>{FB.mailSent=cid+u.uid;}).catch(e=>console.error(e));}
+function watchMails(){if(FB.mailUnsub||!ME.club||ME.role!=='owner')return;
+  FB.mailUnsub=FB.db.collection(MCOL).doc(ME.club).onSnapshot(d=>{FB.mails=d.exists?d.data():{};if(document.querySelector('[data-act=pOk],.mailtag'))renderQuiet();},()=>{FB.mailUnsub=null;});}
+function mailOfUid(u){return (FB.mails[u]||{}).e||'';}
+function mailOfMember(mid){const u=Object.keys(FB.acl||{}).find(k=>FB.acl[k].m===mid);return u?mailOfUid(u):'';}
 function myAcl(){return FB.user&&FB.acl?FB.acl[FB.user.uid]:null;}
 function pendList(){return Object.entries(FB.pending||{}).map(([u,p])=>({u,...p})).sort((a,b)=>(a.at||0)-(b.at||0));}
 function pendHTML(){
   if(!isOwner())return '';const L=pendList();if(!L.length)return '';
-  return `<div class="warnbox"><b>승인 대기 ${L.length}명</b><br>구글로 로그인한 사람이에요. 아는 사람만 승인하세요.
+  return `<div class="warnbox"><b>승인 대기 ${L.length}명</b><br>이름과 로그인한 메일을 보고, 아는 사람만 승인하세요.
   ${L.map(p=>{const m=p.mid&&DB.members.find(x=>x.id===p.mid);
-    return `<div style="margin-top:10px"><b>${esc(p.name||'(이름 없음)')}</b> <span class="mini">구글: ${esc(p.gname||'-')}${m?' · 기존 회원 '+esc(m.name):p.code?' · 초대코드 '+esc(p.code):''}</span><br>
+    return `<div style="margin-top:10px"><b>${esc(p.name||'(이름 없음)')}</b> <span class="mini mailtag">${esc(mailOfUid(p.u)||'메일 확인 중…')}${m?' · 기존 회원 '+esc(m.name):p.code?' · 초대코드 '+esc(p.code):''}</span><br>
     <button class="tg sm" data-act="pOk" data-u="${p.u}">승인</button> <button class="tg sm no" data-act="pNo" data-u="${p.u}">거절</button></div>`;}).join('')}</div>`;
 }
 async function approve(u){
@@ -687,6 +696,7 @@ function subscribe(){
     if(!d.exists)return;
     const v=d.data();
     FB.acl=v.acl||null;FB.pending=v.pending||{};
+    saveMail(ME.club);watchMails();
     const uid_=FB.user&&FB.user.uid,mine=FB.acl&&FB.acl[uid_];
     if(!FB.acl&&ME.role==='owner'&&ME.id){  // 처음: 회장 기기가 자기 구글 계정을 회장으로 등록
       FB.doc.set({acl:{[uid_]:{r:'owner',m:ME.id,b:false}}},{merge:true}).catch(e=>console.error(e));}
@@ -1683,7 +1693,7 @@ function memberSheet(){
   <div class="sec-title">활동 중 ${on.length}명</div>
   <div class="plist sc">${on.map(m=>`<div class="prow">
     <div class="nm">${esc(m.name)}${m.id===ME.id?' (나)':''}
-      <em>${ROLE[m.role]||ROLE.member}${m.app?'':' · 앱 미사용'}${isOwner()&&m.app?' · '+recovery(m.id):''}</em></div>
+      <em>${ROLE[m.role]||ROLE.member}${m.app?'':' · 앱 미사용'}${isOwner()&&mailOfMember(m.id)?' · <span class="mailtag">'+esc(mailOfMember(m.id))+'</span>':''}${isOwner()&&m.app?' · '+recovery(m.id):''}</em></div>
     ${isOwner()&&m.id!==ME.id?`<button class="tg sm" data-act="mRole" data-id="${m.id}">직무</button>
       <button class="tg sm no" data-act="mBlock" data-id="${m.id}">중지</button>`
     :`<span class="tagline ${m.role==='owner'?'t-live':'t-vote'}">${ROLE[m.role]||ROLE.member}</span>`}
