@@ -427,7 +427,7 @@ const EMBED_CFG={
   appId:"1:52732836281:web:054742fbd7cadf41121e68"
 };
 const COL='clubs',ICOL='cinvites';
-const APPVER='v19 · 홈 탭 가운데 배치';
+const APPVER='v20 · 구글 로그인·승인';
 const VAPID="BG_uqgvcYWnrzKtZJkbrRMlsGdh7ofRCBLBg4qJ1U_2KX5G4IhVPeTddbo6OyDu9jt2rYxizBVZ89-GyINgANHc";
 
 /* ═════ 공통 ═════ */
@@ -601,7 +601,7 @@ const agoLabel=t=>{const m=Math.floor((Date.now()-t)/60000);
   return m<1?'방금':m<60?m+'분 전':m<1440?Math.floor(m/60)+'시간 전':Math.floor(m/1440)+'일 전';};
 
 /* ═════ 클라우드 ═════ */
-let FB={db:null,unsub:null,doc:null,lastPush:0};
+let FB={db:null,unsub:null,doc:null,lastPush:0,user:null,acl:null,pending:{},pendN:0};
 const timeout=(p,ms=20000,msg='서버 응답이 없어요. 잠시 후 다시 시도해주세요')=>
   Promise.race([p,new Promise((_,rj)=>setTimeout(()=>rj(new Error(msg)),ms))]);
 function loadFB(){
@@ -610,6 +610,7 @@ function loadFB(){
     const add=s=>new Promise((ok,no)=>{const e=document.createElement('script');e.src=s;e.onload=ok;e.onerror=no;document.head.appendChild(e);});
     add('https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-app-compat.js')
       .then(()=>add('https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-firestore-compat.js'))
+      .then(()=>add('https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-auth-compat.js'))
       .then(()=>add('https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-messaging-compat.js').catch(()=>{}))
       .then(res).catch(rej);});
 }
@@ -619,12 +620,65 @@ async function cloudInit(){
     if(!firebase.apps.length)firebase.initializeApp(EMBED_CFG);
     FB.db=firebase.firestore();
     try{FB.db.settings({experimentalForceLongPolling:true,merge:true});}catch(_){}
-    if(ME.club)subscribe();
+    await authInit();
+    if(FB.user&&ME.club)subscribe();
     return true;
   }catch(e){console.error(e);
     toast(location.protocol==='file:'?'파일을 직접 열면 연결이 안 돼요. 배포 주소로 접속해주세요':'연결 실패: '+(e.code||e.message||''));
     return false;}
 }
+/* ═════ 구글 로그인 · 승인 ═════ */
+function authInit(){
+  const a=firebase.auth();
+  a.getRedirectResult().catch(e=>{console.error(e);toast('로그인 실패: '+(e.code||e.message||''));});
+  return new Promise(res=>{let first=true;
+    a.onAuthStateChanged(u=>{FB.user=u;
+      if(first){first=false;res(u);return;}
+      if(u&&ME.club)subscribe();});});
+}
+async function googleLogin(){
+  const a=firebase.auth(),pr=new firebase.auth.GoogleAuthProvider();
+  pr.setCustomParameters({prompt:'select_account'});
+  try{await a.signInWithPopup(pr);}
+  catch(e){
+    if(/popup|operation-not-supported|web-storage/.test(e.code||'')){await a.signInWithRedirect(pr);return null;}
+    throw e;}
+  FB.user=a.currentUser;return FB.user;
+}
+const FV=()=>firebase.firestore.FieldValue;
+async function askAccess(cid,extra){
+  const u=FB.user;if(!u)return;
+  const p={name:ME.name||u.displayName||'',gname:u.displayName||'',mid:ME.id||'',at:Date.now(),...(extra||{})};
+  await timeout(FB.db.collection(COL).doc(cid).set({pending:{[u.uid]:p}},{merge:true}));
+}
+function myAcl(){return FB.user&&FB.acl?FB.acl[FB.user.uid]:null;}
+function pendList(){return Object.entries(FB.pending||{}).map(([u,p])=>({u,...p})).sort((a,b)=>(a.at||0)-(b.at||0));}
+function pendHTML(){
+  if(!isOwner())return '';const L=pendList();if(!L.length)return '';
+  return `<div class="warnbox"><b>승인 대기 ${L.length}명</b><br>구글로 로그인한 사람이에요. 아는 사람만 승인하세요.
+  ${L.map(p=>{const m=p.mid&&DB.members.find(x=>x.id===p.mid);
+    return `<div style="margin-top:10px"><b>${esc(p.name||'(이름 없음)')}</b> <span class="mini">구글: ${esc(p.gname||'-')}${m?' · 기존 회원 '+esc(m.name):p.code?' · 초대코드 '+esc(p.code):''}</span><br>
+    <button class="tg sm" data-act="pOk" data-u="${p.u}">승인</button> <button class="tg sm no" data-act="pNo" data-u="${p.u}">거절</button></div>`;}).join('')}</div>`;
+}
+async function approve(u){
+  const p=FB.pending[u];if(!p||!FB.doc)return;
+  let m=p.mid&&DB.members.find(x=>x.id===p.mid);
+  if(!m){
+    if(p.code){const iv=(DB.invites||{})[p.code];
+      if(iv&&(iv.used||iv.canceled)&&!await ask('이미 쓴 초대코드예요',`${esc(p.name)} 님이 쓴 코드는 이미 사용됐거나 취소됐어요. 그래도 승인할까요?`,'승인'))return;}
+    m=DB.members.find(x=>x.name===p.name&&!x.app);
+    if(!m){m={id:uid(),name:p.name||p.gname||'이름 없음',role:'member',blocked:false,app:true};DB.members.push(m);}
+    m.app=true;
+    if(p.code&&DB.invites&&DB.invites[p.code])Object.assign(DB.invites[p.code],{used:true,usedBy:m.id,usedName:m.name,usedAt:Date.now()});
+  }
+  FB.lastPush=Date.now();
+  await timeout(FB.doc.update({['acl.'+u]:{r:m.role==='owner'?'owner':'member',m:m.id,b:!!m.blocked},
+    ['pending.'+u]:FV().delete(),data:DB,updatedAt:FB.lastPush}));
+}
+function aclPatch(mid,patch){const up={};
+  Object.entries(FB.acl||{}).forEach(([u,a])=>{if(a.m===mid)up['acl.'+u]={...a,...patch};});return up;}
+function aclSave(up){if(!FB.doc||!Object.keys(up).length)return;
+  FB.doc.update(up).catch(e=>{console.error(e);toast('권한 저장 실패');});}
 function subscribe(){
   if(!FB.db||!ME.club)return;
   FB.unsub?.();
@@ -632,6 +686,19 @@ function subscribe(){
   FB.unsub=FB.doc.onSnapshot(d=>{
     if(!d.exists)return;
     const v=d.data();
+    FB.acl=v.acl||null;FB.pending=v.pending||{};
+    const uid_=FB.user&&FB.user.uid,mine=FB.acl&&FB.acl[uid_];
+    if(!FB.acl&&ME.role==='owner'&&ME.id){  // 처음: 회장 기기가 자기 구글 계정을 회장으로 등록
+      FB.doc.set({acl:{[uid_]:{r:'owner',m:ME.id,b:false}}},{merge:true}).catch(e=>console.error(e));}
+    else if(!mine&&!FB.pending[uid_]){askAccess(ME.club).catch(e=>console.error(e));}
+    const known=((v.data&&v.data.members)||[]).some(m=>m.id===ME.id&&!m.blocked);
+    if(FB.acl&&!mine&&!known){showGate('wait');return;}  // 기존 회원은 규칙 잠그기 전까지 그대로 쓰면서 승인 요청만 넣음
+    if(mine&&mine.b){ME.role='';saveME();showGate('blocked');return;}
+    if(mine&&mine.m&&ME.id!==mine.m){ME.id=mine.m;saveME();}
+    if(GATE==='wait')showGate(null);
+    const pn=Object.keys(FB.pending).length;
+    if(pn>FB.pendN&&ME.role==='owner')toast(`승인 대기 ${pn}명 · 명단에서 확인하세요`);
+    FB.pendN=pn;
     if((v.updatedAt||0)>FB.lastPush&&v.data){
       DB=Object.assign(structuredClone(DEF),v.data);
       localStorage.setItem(DKEY,JSON.stringify(DB));
@@ -639,9 +706,13 @@ function subscribe(){
     const me=DB.members.find(m=>m.id===ME.id);
     if(!me||me.blocked){ME.role='';saveME();showGate('blocked');return;}
     ME.role=me.role;ME.name=me.name;saveME();
-    if(GATE==='blocked')showGate(null);
+    if(GATE==='blocked'||GATE==='wait')showGate(null);
     syncRoles();renderQuiet();
-  },()=>toast('동기화가 끊겼어요'));
+  },e=>{
+    if(e&&e.code==='permission-denied'){  // 아직 승인 전
+      askAccess(ME.club).catch(()=>{});showGate('wait');
+      clearTimeout(FB.retry);FB.retry=setTimeout(()=>{if(GATE==='wait')subscribe();},20000);return;}
+    toast('동기화가 끊겼어요');});
 }
 function cloudPush(){
   if(!FB.doc)return;
@@ -653,7 +724,8 @@ async function createClub(name,cname){
   ME={id:uid(),name,role:'owner',club:id};
   DB=structuredClone(DEF);DB.name=cname||'SCALE';
   DB.members=[{id:ME.id,name,role:'owner',blocked:false,app:true}];
-  await timeout(FB.db.collection(COL).doc(id).set({title:DB.name,data:DB,updatedAt:Date.now(),createdAt:Date.now()}));
+  await timeout(FB.db.collection(COL).doc(id).set({title:DB.name,data:DB,updatedAt:Date.now(),createdAt:Date.now(),
+    acl:{[FB.user.uid]:{r:'owner',m:ME.id,b:false}}}));
   saveME();localStorage.setItem(DKEY,JSON.stringify(DB));subscribe();
 }
 async function makeInvite(who){
@@ -667,37 +739,17 @@ async function redeem(code,name){
   const inv=await timeout(FB.db.collection(ICOL).doc(code).get());
   if(!inv.exists)throw new Error('없는 초대코드예요');
   const cid=inv.data().club;
-  const ref=FB.db.collection(COL).doc(cid);
-  const snap=await timeout(ref.get());
-  if(!snap.exists)throw new Error('장부를 찾을 수 없어요');
-  const d=snap.data().data||{};
-  const meta=(d.invites||{})[code];
-  if(!meta)throw new Error('만료된 초대코드예요');
-  if(meta.used)throw new Error('이미 사용된 초대코드예요');
-  if(meta.canceled)throw new Error('취소된 초대코드예요');
-  const myId=uid();
-  d.members=d.members||[];
-  const same=d.members.find(m=>m.name===name&&!m.app);
-  if(same){same.id=myId;same.app=true;}
-  else d.members.push({id:myId,name,role:'member',blocked:false,app:true});
-  d.invites[code]={...meta,used:true,usedBy:myId,usedName:name,usedAt:Date.now()};
-  await timeout(ref.set({data:d,updatedAt:Date.now()},{merge:true}));
-  ME={id:myId,name,role:'member',club:cid};
-  DB=Object.assign(structuredClone(DEF),d);
-  saveME();localStorage.setItem(DKEY,JSON.stringify(DB));subscribe();
+  ME={id:'',name,role:'',club:cid};saveME();
+  await askAccess(cid,{name,code});
+  subscribe();
 }
 async function restore(raw){
   const i=raw.lastIndexOf('-');
   if(i<1)throw new Error('복구 코드 형식이 아니에요');
   const cid=raw.slice(0,i).trim(),myId=raw.slice(i+1).trim();
-  const snap=await timeout(FB.db.collection(COL).doc(cid).get());
-  if(!snap.exists)throw new Error('그런 장부가 없어요');
-  const d=snap.data().data||{};
-  const me=(d.members||[]).find(m=>m.id===myId);
-  if(!me)throw new Error('이 코드는 등록된 사람이 아니에요');
-  ME={id:myId,name:me.name,role:me.role,club:cid};
-  DB=Object.assign(structuredClone(DEF),d);
-  saveME();localStorage.setItem(DKEY,JSON.stringify(DB));subscribe();
+  ME={id:myId,name:'',role:'',club:cid};saveME();
+  await askAccess(cid,{mid:myId});
+  subscribe();
 }
 
 /* ═════ 푸시 등록 ═════ */
@@ -763,6 +815,15 @@ function showGate(v){GATE=v;const g=document.getElementById('gate');
   if(!v){g.classList.remove('on');g.innerHTML='';return;}
   g.innerHTML=gateView();g.classList.add('on');}
 function gateView(){
+  if(GATE==='login')return `<div class="g-wrap">${LOGO}
+    <div class="g-title">SCALE</div>
+    <div class="g-sub">학회원 확인을 위해 구글 계정으로 로그인해 주세요.<br>처음 한 번만 하면 돼요.</div>
+    <button class="btn" data-act="gLogin">구글로 로그인</button></div>`;
+  if(GATE==='wait')return `<div class="g-wrap">${LOGO}
+    <div class="g-title">승인을 기다리고 있어요</div>
+    <div class="g-sub">${ROLE.owner}이 승인하면 자동으로 열려요.<br>${esc(FB.user&&FB.user.email||'')}</div>
+    <button class="btn ghost small" data-act="gLeave">처음 화면으로</button>
+    <button class="g-back" data-act="gLogout">다른 구글 계정으로</button></div>`;
   if(GATE==='blocked')return `<div class="g-wrap">${LOGO}
     <div class="g-title">접근이 중지됐어요</div>
     <div class="g-sub">${ROLE.owner}이 이 기기의 사용을 중지했습니다.<br>다시 쓰려면 문의해주세요.</div>
@@ -1610,7 +1671,7 @@ function memberSheet(){
     if(isOwner()&&m.app)bits.push(recovery(m.id));
     return bits.join(' · ');
   };
-  open_('참여자 명단',`
+  open_('참여자 명단',`${pendHTML()}
   <div class="mini" style="margin-bottom:12px">초대코드로 들어온 사람은 자동으로 올라가요. 앱을 안 쓰는 학회원은 아래에서 직접 추가하시면 정산에 넣을 수 있습니다.</div>
   ${dups.length?`<div class="warnbox">⚠️ <b>같은 이름이 두 번 있어요</b><br>
     ${dups.map(n=>esc(n)).join(', ')}<br><br>
@@ -2011,6 +2072,17 @@ document.addEventListener('click',async e=>{
   if(a==='toast')return toast(b.dataset.m);
 
   /* 게이트 */
+  if(a==='gLogin'){b.disabled=true;
+    try{if(!FB.db&&!await cloudInit())return;const u=await googleLogin();
+      if(u){if(ME.club){subscribe();showGate(null);render();splash();}else showGate('welcome');}}
+    catch(err){console.error(err);toast('로그인 실패: '+(err.code||err.message||''));}
+    b.disabled=false;return;}
+  if(a==='gLogout'){FB.unsub?.();await firebase.auth().signOut();FB.user=null;return showGate('login');}
+  if(a==='pOk'){if(!gO())return;try{await approve(b.dataset.u);memberSheet();render();toast('승인했어요');}
+    catch(err){console.error(err);toast('승인 실패: '+(err.code||err.message||''));}return;}
+  if(a==='pNo'){if(!gO())return;if(!await ask('거절할까요?','이 사람은 들어올 수 없어요.','거절'))return;
+    try{await FB.doc.update({['pending.'+b.dataset.u]:FV().delete()});memberSheet();toast('거절했어요');}
+    catch(err){toast('실패: '+(err.code||err.message||''));}return;}
   if(a==='gHome')return showGate('welcome');
   if(a==='gJoinView')return showGate('join');
   if(a==='gCreateView')return showGate('create');
@@ -2024,7 +2096,7 @@ document.addEventListener('click',async e=>{
     b.textContent='참여하는 중…';b.disabled=true;
     const undo=()=>{b.textContent='참여하기';b.disabled=false;};
     if(!FB.db&&!await cloudInit())return undo();
-    try{await redeem(JOINCODE,n);showGate(null);render();splash();}
+    try{await redeem(JOINCODE,n);showGate('wait');}
     catch(err){console.error(err);toast(err.message||'참여 실패');undo();}
     return;}
   if(a==='gCreate'){const n=document.getElementById('cn').value.trim(),l=document.getElementById('cl').value.trim();
@@ -2040,7 +2112,7 @@ document.addEventListener('click',async e=>{
     b.textContent='확인 중…';b.disabled=true;
     const undo=()=>{b.textContent='돌아가기';b.disabled=false;};
     if(!FB.db&&!await cloudInit())return undo();
-    try{await restore(c);showGate(null);render();splash();}
+    try{await restore(c);showGate('wait');}
     catch(err){console.error(err);toast(err.message||'복구 실패');undo();}
     return;}
 
@@ -2366,12 +2438,13 @@ document.addEventListener('click',async e=>{
   if(a==='handOver'){if(!await ask(`${ROLE.owner}을 넘길까요?`,`나는 ${ROLE.vice}가 됩니다. 되돌리려면 새 ${ROLE.owner}이 다시 넘겨줘야 해요.`,'넘기기'))return;
     const m=DB.members.find(x=>x.id===b.dataset.id);m.role='owner';
     const me=DB.members.find(x=>x.id===ME.id);if(me)me.role='vice';
+    aclSave({...aclPatch(m.id,{r:'owner'}),...aclPatch(ME.id,{r:'member'})});
     ME.role='vice';saveME();saveDB();close_(true);render();toast('넘겼어요');return;}
   if(a==='mBlock'){if(!gO())return;const m=DB.members.find(x=>x.id===b.dataset.id);
-    m.blocked=!m.blocked;saveDB();memberSheet();render();toast(m.blocked?'중지했어요':'해제했어요');return;}
+    m.blocked=!m.blocked;aclSave(aclPatch(m.id,{b:m.blocked}));saveDB();memberSheet();render();toast(m.blocked?'중지했어요':'해제했어요');return;}
   if(a==='mPurge'){if(!gO())return;const m=DB.members.find(x=>x.id===b.dataset.id);
     if(!await ask(`${m.name} 님을 지울까요?`,'명단에서 완전히 사라져요.<br>과거 정산에 적힌 이름은 남습니다.','영구삭제'))return;
-    DB.members=DB.members.filter(x=>x.id!==b.dataset.id);saveDB();memberSheet();render();toast('영구삭제했어요');return;}
+    aclSave(aclPatch(b.dataset.id,{b:true}));DB.members=DB.members.filter(x=>x.id!==b.dataset.id);saveDB();memberSheet();render();toast('영구삭제했어요');return;}
   if(a==='settings'){if(!gM())return;return settingsSheet();}
   if(a==='saveSettings'){if(!gM())return;
     DB.name=document.getElementById('setName').value.trim()||'SCALE';
@@ -2506,7 +2579,8 @@ if('serviceWorker' in navigator){
   s.src='https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';s.onerror=()=>{};document.head.appendChild(s);})();
 render();
 cloudInit().then(()=>{
-  if(!ME.club)showGate('welcome');
+  if(FB.db&&!FB.user)showGate('login');
+  else if(!ME.club)showGate('welcome');
   else if(blocked())showGate('blocked');
   else{
     if(pendingAtt().length)showAttGate(todayAtt());else splash();
